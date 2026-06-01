@@ -1,10 +1,10 @@
 import logging
+import traceback
 
-from fastapi import APIRouter, Request, Query, HTTPException
+from fastapi import APIRouter, Query, HTTPException
 from fastapi.responses import PlainTextResponse
 
 from app.config import get_settings
-from app.models.schemas import InstagramWebhookPayload, MessageData
 from app.database import crud
 from app.services.llm_service import generate_reply
 from app.services.instagram_service import send_message
@@ -33,6 +33,13 @@ async def verify_webhook(
 async def receive_webhook(payload: dict):
     settings = get_settings()
 
+    # ──────────────────────────────────────────────
+    # 1. Log the full incoming payload
+    # ──────────────────────────────────────────────
+    logger.info("=== WEBHOOK POST RECEIVED ===")
+    logger.info("Full payload:\n%s", _pretty(payload))
+    # ──────────────────────────────────────────────
+
     if payload.get("object") != "instagram":
         logger.warning("Received non-instagram webhook object: %s", payload.get("object"))
         return {"status": "ignored"}
@@ -46,35 +53,63 @@ async def receive_webhook(payload: dict):
             message_text = message.get("text", "").strip()
             timestamp = message.get("timestamp", 0)
 
+            # ──────────────────────────────────────────
+            # 2. Log sender ID and message text
+            # ──────────────────────────────────────────
+            logger.info("sender.id = %s", sender_id)
+            logger.info("message.text = %s", message_text)
+            logger.info("message timestamp = %s", timestamp)
+            logger.info("messaging keys = %s", list(messaging.keys()))
+            # ──────────────────────────────────────────
+
             if not sender_id or not message_text:
-                logger.debug("Skipping empty message or sender")
+                logger.debug("Skipping — empty sender or message text")
                 continue
 
             if message.get("is_echo", False):
-                logger.debug("Skipping echo/self-sent message")
+                logger.debug("Skipping — echo / self-sent message")
                 continue
 
             if await crud.message_exists(sender_id, message_text):
-                logger.debug("Skipping duplicate message from %s", sender_id)
+                logger.debug("Skipping — duplicate message from %s", sender_id)
                 continue
 
-            logger.info("Processing message from %s: %.60s", sender_id, message_text)
+            # ──────────────────────────────────────────
+            # 3. Reply generation starts
+            # ──────────────────────────────────────────
+            logger.info("Generating LLM reply for %s: %.100s", sender_id, message_text)
 
             history = await crud.get_recent_history(sender_id, limit=6)
 
             try:
                 reply = await generate_reply(message_text, history)
+                logger.info("LLM reply generated: %.120s", reply)
             except Exception as e:
-                logger.error("LLM generation failed for %s: %s", sender_id, e)
+                logger.error("LLM generation failed for %s", sender_id)
+                logger.error("Exception: %s\n%s", e, traceback.format_exc())
                 reply = "Please share your details and our team will connect with you shortly."
+            # ──────────────────────────────────────────
 
             await crud.save_chat_message(sender_id, message_text, reply)
 
             await process_lead(sender_id, message_text)
 
+            # ──────────────────────────────────────────
+            # 4. Send reply through Instagram Graph API
+            # ──────────────────────────────────────────
+            logger.info("Sending reply to %s via Instagram API", sender_id)
             try:
-                await send_message(sender_id, reply)
+                api_resp = await send_message(sender_id, reply)
+                logger.info("Instagram send-message API response: %s", api_resp)
             except Exception as e:
-                logger.error("Failed to send message to %s: %s", sender_id, e)
+                logger.error("Failed to send message to %s", sender_id)
+                logger.error("Exception: %s\n%s", e, traceback.format_exc())
+            # ──────────────────────────────────────────
 
     return {"status": "received"}
+
+
+def _pretty(obj: dict) -> str:
+    """Compact helper to pretty-print a dict for logs."""
+    import json
+    return json.dumps(obj, indent=2, default=str, ensure_ascii=False)

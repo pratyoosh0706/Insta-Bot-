@@ -1,4 +1,5 @@
 import logging
+import traceback
 
 import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception
@@ -23,7 +24,8 @@ def _is_retryable(exc: BaseException) -> bool:
 )
 async def send_message(recipient_id: str, message_text: str) -> dict:
     settings = get_settings()
-    url = f"{META_GRAPH_API}/{settings.meta_page_access_token}/messages"
+    url = f"{META_GRAPH_API}/me/messages"
+    params = {"access_token": settings.meta_page_access_token}
 
     payload = {
         "recipient": {"id": recipient_id},
@@ -31,9 +33,29 @@ async def send_message(recipient_id: str, message_text: str) -> dict:
         "message": {"text": message_text},
     }
 
+    logger.info(
+        "Calling Instagram Graph API — recipient=%s text=%.80s",
+        recipient_id, message_text,
+    )
+
     async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(url, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        logger.info("Message sent to %s: message_id=%s", recipient_id, data.get("message_id"))
+        resp = await client.post(url, params=params, json=payload)
+
+        try:
+            data = resp.json()
+        except Exception:
+            data = None
+
+        if resp.is_error:
+            logger.error(
+                "Instagram API error — status=%s body=%s\n%s",
+                resp.status_code, data or resp.text,
+                traceback.format_exc() if not data else "",
+            )
+            resp.raise_for_status()
+
+        logger.info(
+            "Instagram API success — recipient=%s message_id=%s response=%s",
+            recipient_id, data.get("message_id") if data else "?", data,
+        )
         return data
